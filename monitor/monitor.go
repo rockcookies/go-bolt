@@ -29,6 +29,8 @@ type Monitor struct {
 	pullGaps  map[string]*TimeGap
 	readyGaps map[string]*TimeGap
 	lastData  *MonitorData
+
+	done chan struct{}
 }
 
 // NewMonitor creates a new monitor with the given snapshot interval.
@@ -38,23 +40,36 @@ func NewMonitor(intervalSeconds int64) *Monitor {
 		counters:   make(map[string]*Counter),
 		pullGaps:   make(map[string]*TimeGap),
 		readyGaps:  make(map[string]*TimeGap),
+		done:       make(chan struct{}),
 	}
 }
 
 // Start launches the periodic snapshot goroutine.
-func (m *Monitor) Start(stopCh <-chan struct{}) {
+// If wg is non-nil, it records the goroutine so callers can wait for it to finish.
+func (m *Monitor) Start(wg *sync.WaitGroup) {
+	if wg != nil {
+		wg.Add(1)
+	}
 	go func() {
+		if wg != nil {
+			defer wg.Done()
+		}
 		ticker := time.NewTicker(time.Duration(m.intervalMs) * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-stopCh:
+			case <-m.done:
 				return
 			case <-ticker.C:
 				m.snapshot()
 			}
 		}
 	}()
+}
+
+// Shutdown signals the background goroutine to stop.
+func (m *Monitor) Shutdown() {
+	close(m.done)
 }
 
 func (m *Monitor) getCounter(topic string) *Counter {

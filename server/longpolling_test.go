@@ -17,11 +17,11 @@ import (
 func TestLongPolling_ImmediateReturn(t *testing.T) {
 	env := testutil.SetupTestServer(t)
 	ctx := context.Background()
-	env.Server.Start(ctx)
-	defer env.Server.Stop()
+	env.Server.Start(nil, ctx)
+	defer env.Server.Shutdown()
 	lp := server.NewLongPollingExecutor(env.Server)
-	lp.Start(ctx)
-	defer lp.Stop()
+	lp.Start(nil, ctx)
+	defer lp.Shutdown()
 
 	// Put a message in the ready queue.
 	env.Server.SendMsg(ctx, &model.SendRequest{
@@ -37,11 +37,11 @@ func TestLongPolling_ImmediateReturn(t *testing.T) {
 func TestLongPolling_Timeout(t *testing.T) {
 	env := testutil.SetupTestServer(t)
 	ctx := context.Background()
-	env.Server.Start(ctx)
-	defer env.Server.Stop()
+	env.Server.Start(nil, ctx)
+	defer env.Server.Shutdown()
 	lp := server.NewLongPollingExecutor(env.Server)
-	lp.Start(ctx)
-	defer lp.Stop()
+	lp.Start(nil, ctx)
+	defer lp.Shutdown()
 
 	start := time.Now()
 	resp := lp.LongPollingMsg(ctx, &model.PullRequest{Topic: "topic1", Batch: 1}, 500)
@@ -56,11 +56,11 @@ func TestLongPolling_Timeout(t *testing.T) {
 func TestLongPolling_WaitThenReturn(t *testing.T) {
 	env := testutil.SetupTestServer(t)
 	ctx := context.Background()
-	env.Server.Start(ctx)
-	defer env.Server.Stop()
+	env.Server.Start(nil, ctx)
+	defer env.Server.Shutdown()
 	lp := server.NewLongPollingExecutor(env.Server)
-	lp.Start(ctx)
-	defer lp.Stop()
+	lp.Start(nil, ctx)
+	defer lp.Shutdown()
 
 	var wg sync.WaitGroup
 	var resp *model.PullResponse
@@ -92,11 +92,11 @@ func TestLongPolling_WaitThenReturn(t *testing.T) {
 func TestLongPolling_Concurrent(t *testing.T) {
 	env := testutil.SetupTestServer(t)
 	ctx := context.Background()
-	env.Server.Start(ctx)
-	defer env.Server.Stop()
+	env.Server.Start(nil, ctx)
+	defer env.Server.Shutdown()
 	lp := server.NewLongPollingExecutor(env.Server)
-	lp.Start(ctx)
-	defer lp.Stop()
+	lp.Start(nil, ctx)
+	defer lp.Shutdown()
 
 	// Start 3 concurrent long polls on the same topic.
 	var wg sync.WaitGroup
@@ -121,11 +121,11 @@ func TestLongPolling_Concurrent(t *testing.T) {
 func TestLongPolling_MultiTopic(t *testing.T) {
 	env := testutil.SetupTestServer(t)
 	ctx := context.Background()
-	env.Server.Start(ctx)
-	defer env.Server.Stop()
+	env.Server.Start(nil, ctx)
+	defer env.Server.Shutdown()
 	lp := server.NewLongPollingExecutor(env.Server)
-	lp.Start(ctx)
-	defer lp.Stop()
+	lp.Start(nil, ctx)
+	defer lp.Shutdown()
 
 	// Put a message on topic1.
 	env.Server.SendMsg(ctx, &model.SendRequest{

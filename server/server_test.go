@@ -450,7 +450,7 @@ func (s *ServerSuite) TestDeleteMsg_Release() {
 	})
 
 	resp := s.env.Server.DeleteMsg(s.ctx, &model.DeleteRequest{
-		Topic: "topic1", MsgID: "msg1", Release: true,
+		Topic: "topic1", MsgID: "msg1", HardDelete: true,
 	})
 	require.Equal(s.T(), model.CodeSuccess, resp.Code)
 
@@ -465,7 +465,7 @@ func (s *ServerSuite) TestDeleteMsg_FromReady() {
 	})
 
 	resp := s.env.Server.DeleteMsg(s.ctx, &model.DeleteRequest{
-		Topic: "topic1", MsgID: "msg1", Release: true,
+		Topic: "topic1", MsgID: "msg1", HardDelete: true,
 	})
 	require.Equal(s.T(), model.CodeSuccess, resp.Code)
 	assert.False(s.T(), s.env.Server.HasReadyMsg(s.ctx, "topic1"))
