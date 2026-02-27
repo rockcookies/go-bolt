@@ -42,6 +42,34 @@ type Config struct {
 
 	// ScheduleWorkers is the number of concurrent workers for scheduled tasks.
 	ScheduleWorkers int
+
+	// TriggerGraceMillis is the grace period (ms) added to "now" when checking trigger times.
+	// Messages within this window are considered due and moved to the ready queue.
+	TriggerGraceMillis int64
+
+	// DirectReadyThresholdMillis is the delay threshold (ms) below which a message is placed
+	// directly in the ready queue instead of the waiting queue on send.
+	DirectReadyThresholdMillis int64
+
+	// NormalMsgTTLMultiplier is the multiplier applied to EndLifeMsgExpireMillis when
+	// computing the normal-lifecycle message TTL in Redis.
+	NormalMsgTTLMultiplier int64
+
+	// CheckExpireBatchSize is the batch size used when scanning the ready queue for
+	// expired messages in CheckExpireMsg.
+	CheckExpireBatchSize int64
+
+	// ActiveCacheTTLSeconds is the local in-process cache TTL for topic activity (seconds).
+	// Reduces redundant Redis writes when marking a topic active.
+	ActiveCacheTTLSeconds int64
+
+	// ReadyEventFlushMillis is the interval (ms) at which batched ready-event
+	// notifications are flushed via Redis PubSub.
+	ReadyEventFlushMillis int64
+
+	// ShutdownTimeoutSeconds is the graceful shutdown timeout (seconds).
+	// After this duration the process exits even if background goroutines are still running.
+	ShutdownTimeoutSeconds int64
 }
 
 // DefaultConfig returns a Config with sensible defaults matching the Java version.
@@ -61,5 +89,12 @@ func DefaultConfig() *Config {
 		LongPollingTimeoutMillis:    10_000,
 		LongPollingTaskQueueSize:    100_000,
 		ScheduleWorkers:             cpus * 4,
+		TriggerGraceMillis:          100,
+		DirectReadyThresholdMillis:  100,
+		NormalMsgTTLMultiplier:      3,
+		CheckExpireBatchSize:        100,
+		ActiveCacheTTLSeconds:       30,
+		ReadyEventFlushMillis:       100,
+		ShutdownTimeoutSeconds:      8,
 	}
 }
