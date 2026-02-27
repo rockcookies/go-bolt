@@ -7,7 +7,10 @@ const (
 	CodeSuccess    ErrorCode = 200
 	CodeParamWrong ErrorCode = 400
 	CodeNotExists  ErrorCode = 404
-	CodeUnknown    ErrorCode = 500
+	// CodeInternalError is returned when an internal server error occurs.
+	CodeInternalError ErrorCode = 500
+	// CodeUnknown is an alias for CodeInternalError kept for backward compatibility.
+	CodeUnknown ErrorCode = 500
 )
 
 // String returns a human-readable name for the error code.
@@ -19,7 +22,7 @@ func (c ErrorCode) String() string {
 		return "PARAM_WRONG"
 	case CodeNotExists:
 		return "NOT_EXISTS"
-	case CodeUnknown:
+	case CodeInternalError:
 		return "UNKNOWN"
 	default:
 		return "UNKNOWN"

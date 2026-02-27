@@ -17,14 +17,6 @@ type PullRequest struct {
 	Batch            int    `json:"batch"`
 }
 
-// LongPollingRequest is the request for long polling messages.
-type LongPollingRequest struct {
-	Topic                string `json:"topic"`
-	AckTimeoutMillis     int64  `json:"ackTimeoutMillis"`
-	Batch                int    `json:"batch"`
-	LongPollingTimeoutMs int64  `json:"longPollingTimeoutMillis"`
-}
-
 // AckRequest is the request for acknowledging a message.
 type AckRequest struct {
 	Topic string `json:"topic"`
@@ -34,9 +26,11 @@ type AckRequest struct {
 
 // DeleteRequest is the request for deleting a message.
 type DeleteRequest struct {
-	Topic   string `json:"topic"`
-	MsgID   string `json:"msgId"`
-	Release bool   `json:"release"`
+	Topic string `json:"topic"`
+	MsgID string `json:"msgId"`
+	// HardDelete, when true, removes the message from Redis entirely.
+	// When false (default), the message is soft-deleted (status set to StatusDelete).
+	HardDelete bool `json:"hardDelete"`
 }
 
 // GetRequest is the request for getting a message.
