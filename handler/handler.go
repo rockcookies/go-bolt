@@ -116,9 +116,9 @@ func (h *Handler) handleDeleteMsg(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req := &model.DeleteRequest{
-		Topic:   r.FormValue("topic"),
-		MsgID:   r.FormValue("msgId"),
-		Release: r.FormValue("release") == "true",
+		Topic:      r.FormValue("topic"),
+		MsgID:      r.FormValue("msgId"),
+		HardDelete: r.FormValue("hardDelete") == "true",
 	}
 
 	resp := h.server.DeleteMsg(r.Context(), req)

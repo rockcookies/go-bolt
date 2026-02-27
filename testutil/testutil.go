@@ -6,6 +6,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/rockcookies/go-bolt/config"
+	ibroker "github.com/rockcookies/go-bolt/internal/broker"
 	"github.com/rockcookies/go-bolt/monitor"
 	"github.com/rockcookies/go-bolt/server"
 )
@@ -17,6 +18,7 @@ type Env struct {
 	Config  *config.Config
 	Monitor *monitor.Monitor
 	Server  *server.Server
+	Broker  ibroker.Broker
 }
 
 // SetupTestServer creates a full test environment with miniredis.
@@ -50,6 +52,7 @@ func SetupTestServerWithConfig(t *testing.T, cfg *config.Config) *Env {
 	}
 
 	mon := monitor.NewMonitor(cfg.MonitorIntervalSeconds)
+	b := ibroker.NewRDB(client, cfg.Namespace)
 	srv := server.NewServer(client, cfg, mon)
 
 	return &Env{
@@ -58,5 +61,6 @@ func SetupTestServerWithConfig(t *testing.T, cfg *config.Config) *Env {
 		Config:  cfg,
 		Monitor: mon,
 		Server:  srv,
+		Broker:  b,
 	}
 }

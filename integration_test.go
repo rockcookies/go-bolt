@@ -155,7 +155,7 @@ func (s *IntegrationSuite) TestE2E_DeleteAndRelease() {
 
 	// Delete with release.
 	delResp := s.env.Server.DeleteMsg(s.ctx, &model.DeleteRequest{
-		Topic: "e2e", MsgID: "del-release", Release: true,
+		Topic: "e2e", MsgID: "del-release", HardDelete: true,
 	})
 	require.Equal(s.T(), model.CodeSuccess, delResp.Code)
 
@@ -206,11 +206,11 @@ func (s *IntegrationSuite) TestE2E_MultiTopic() {
 func (s *IntegrationSuite) TestE2E_LongPolling_Flow() {
 	env := s.env
 	ctx := s.ctx
-	env.Server.Start(ctx)
-	defer env.Server.Stop()
+	env.Server.Start(nil, ctx)
+	defer env.Server.Shutdown()
 	lp := server.NewLongPollingExecutor(env.Server)
-	lp.Start(ctx)
-	defer lp.Stop()
+	lp.Start(nil, ctx)
+	defer lp.Shutdown()
 
 	done := make(chan *model.PullResponse, 1)
 	go func() {

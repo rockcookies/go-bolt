@@ -34,9 +34,9 @@ func TestHandlerSuite(t *testing.T) {
 func (s *HandlerSuite) SetupTest() {
 	s.env = testutil.SetupTestServer(s.T())
 	ctx := context.Background()
-	s.env.Server.Start(ctx)
+	s.env.Server.Start(nil, ctx)
 	s.lp = server.NewLongPollingExecutor(s.env.Server)
-	s.lp.Start(ctx)
+	s.lp.Start(nil, ctx)
 
 	s.mux = http.NewServeMux()
 	h := handler.NewHandler(s.env.Server, s.lp, s.env.Monitor)
@@ -44,8 +44,8 @@ func (s *HandlerSuite) SetupTest() {
 	s.server = httptest.NewServer(s.mux)
 	s.T().Cleanup(func() {
 		s.server.Close()
-		s.lp.Stop()
-		s.env.Server.Stop()
+		s.lp.Shutdown()
+		s.env.Server.Shutdown()
 	})
 }
 
