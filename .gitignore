@@ -1,0 +1,12 @@
+/out
+/.run
+
+# Editor directories and files
+*.DS_Store
+.claude/settings.local.json
+.idea
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
