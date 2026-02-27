@@ -1,372 +1,377 @@
 package server
 
 import (
-	"context"
-	"fmt"
-	"log/slog"
-	"strconv"
-	"time"
+"context"
+"strconv"
+"sync"
+"time"
 
-	"github.com/redis/go-redis/v9"
-	"github.com/rockcookies/go-bolt/pkg/lock"
+"github.com/rockcookies/go-bolt/config"
+ibroker "github.com/rockcookies/go-bolt/internal/broker"
+ilog "github.com/rockcookies/go-bolt/internal/log"
+"github.com/rockcookies/go-bolt/monitor"
 )
+
+// SchedulerParams contains all dependencies required by Scheduler.
+// Use NewScheduler for the common case; use NewSchedulerWithParams in tests
+// with injected mocks.
+type SchedulerParams struct {
+Broker  ibroker.Broker
+Config  *config.Config
+Monitor *monitor.Monitor
+Logger  ilog.Logger
+// Server is kept for business-logic helpers (checkMsgLife, publishMsgReadyEvent).
+Server *Server
+}
 
 // Scheduler manages the periodic background tasks that drive the delay queue.
 type Scheduler struct {
-	server     *Server
-	workerPool chan struct{}
-	stopCh     chan struct{}
+broker  ibroker.Broker
+cfg     *config.Config
+monitor *monitor.Monitor
+logger  ilog.Logger
+server  *Server
+
+workerPool chan struct{}
+workerWg   sync.WaitGroup // tracks in-flight worker goroutines
 }
 
-// NewScheduler creates a new scheduler for the given server.
+// NewScheduler creates a Scheduler using the Server's own broker and config.
+// This is the primary constructor for production and tests.
 func NewScheduler(server *Server) *Scheduler {
-	workers := server.cfg.ScheduleWorkers
-	if workers <= 0 {
-		workers = 4
-	}
-	return &Scheduler{
-		server:     server,
-		workerPool: make(chan struct{}, workers),
-		stopCh:     make(chan struct{}),
-	}
+return NewSchedulerWithParams(SchedulerParams{
+Broker:  server.Broker(),
+Config:  server.Config(),
+Monitor: server.Monitor(),
+Logger:  server.logger,
+Server:  server,
+})
+}
+
+// NewSchedulerWithParams creates a Scheduler with explicit dependency injection.
+func NewSchedulerWithParams(p SchedulerParams) *Scheduler {
+if p.Logger == nil {
+p.Logger = ilog.NewDefaultLogger()
+}
+workers := p.Config.ScheduleWorkers
+if workers <= 0 {
+workers = 4
+}
+return &Scheduler{
+broker:     p.Broker,
+cfg:        p.Config,
+monitor:    p.Monitor,
+logger:     p.Logger,
+server:     p.Server,
+workerPool: make(chan struct{}, workers),
+}
 }
 
 // Start begins the periodic scheduling loops.
-func (sc *Scheduler) Start(ctx context.Context) {
-	msgInterval := time.Duration(sc.server.cfg.MsgScheduleMillis) * time.Millisecond
-	topicInterval := time.Duration(sc.server.cfg.TopicScheduleSeconds) * time.Second
+// If wg is non-nil each goroutine registers itself so callers can wait for completion.
+func (sc *Scheduler) Start(wg *sync.WaitGroup, ctx context.Context) {
+msgInterval := time.Duration(sc.cfg.MsgScheduleMillis) * time.Millisecond
+topicInterval := time.Duration(sc.cfg.TopicScheduleSeconds) * time.Second
 
-	// Message schedule ticker: checkTrigger, checkTimeout, checkExpire.
-	go func() {
-		ticker := time.NewTicker(msgInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-sc.stopCh:
-				return
-			case <-ticker.C:
-				sc.runMsgSchedule(ctx)
-			}
-		}
-	}()
+// Message schedule ticker: checkTrigger, checkTimeout, checkExpire.
+if wg != nil {
+wg.Add(1)
+}
+go func() {
+if wg != nil {
+defer wg.Done()
+}
+ticker := time.NewTicker(msgInterval)
+defer ticker.Stop()
+for {
+select {
+case <-ctx.Done():
+return
+case <-ticker.C:
+sc.runMsgSchedule(ctx)
+}
+}
+}()
 
-	// Topic activity check ticker.
-	go func() {
-		ticker := time.NewTicker(topicInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-sc.stopCh:
-				return
-			case <-ticker.C:
-				sc.runTopicSchedule(ctx)
-			}
-		}
-	}()
+// Topic activity check ticker.
+if wg != nil {
+wg.Add(1)
+}
+go func() {
+if wg != nil {
+defer wg.Done()
+}
+ticker := time.NewTicker(topicInterval)
+defer ticker.Stop()
+for {
+select {
+case <-ctx.Done():
+return
+case <-ticker.C:
+sc.runTopicSchedule(ctx)
+}
+}
+}()
 }
 
-// Stop signals the scheduler to stop.
-func (sc *Scheduler) Stop() {
-	close(sc.stopCh)
+// Shutdown waits for all in-flight worker goroutines to finish.
+// It should be called after the context passed to Start has been cancelled.
+func (sc *Scheduler) Shutdown() {
+sc.workerWg.Wait()
 }
 
 func (sc *Scheduler) runMsgSchedule(ctx context.Context) {
-	topics := sc.getAllTopics(ctx)
-	for _, topic := range topics {
-		t := topic
-		sc.submit(func() { sc.CheckTriggerMsg(ctx, t) })
-		sc.submit(func() { sc.CheckTimeoutMsg(ctx, t) })
-		sc.submit(func() { sc.CheckExpireMsg(ctx, t) })
-	}
+topics, err := sc.broker.GetAllTopics(ctx)
+if err != nil {
+sc.logger.Error("runMsgSchedule GetAllTopics failed", "error", err)
+return
+}
+for _, topic := range topics {
+t := topic
+sc.submit(func() { sc.CheckTriggerMsg(ctx, t) })
+sc.submit(func() { sc.CheckTimeoutMsg(ctx, t) })
+sc.submit(func() { sc.CheckExpireMsg(ctx, t) })
+}
 }
 
 func (sc *Scheduler) runTopicSchedule(ctx context.Context) {
-	topics := sc.getAllTopics(ctx)
-	for _, topic := range topics {
-		t := topic
-		sc.submit(func() { sc.CheckActive(ctx, t) })
-	}
+topics, err := sc.broker.GetAllTopics(ctx)
+if err != nil {
+sc.logger.Error("runTopicSchedule GetAllTopics failed", "error", err)
+return
+}
+for _, topic := range topics {
+t := topic
+sc.submit(func() { sc.CheckActive(ctx, t) })
+}
 }
 
 func (sc *Scheduler) submit(fn func()) {
-	select {
-	case sc.workerPool <- struct{}{}:
-		go func() {
-			defer func() { <-sc.workerPool }()
-			fn()
-		}()
-	default:
-		// Worker pool full, skip this iteration.
-	}
+select {
+case sc.workerPool <- struct{}{}:
+sc.workerWg.Add(1)
+go func() {
+defer sc.workerWg.Done()
+defer func() { <-sc.workerPool }()
+fn()
+}()
+default:
+// Worker pool full, skip this iteration.
 }
-
-func (sc *Scheduler) getAllTopics(ctx context.Context) []string {
-	ns := sc.server.cfg.Namespace
-	var topics []string
-
-	members1, err := sc.server.client.ZRangeByScore(ctx, topicsKey(ns), &redis.ZRangeBy{
-		Min: "-inf", Max: "+inf",
-	}).Result()
-	if err == nil {
-		topics = append(topics, members1...)
-	}
-
-	members2, err := sc.server.client.ZRangeByScore(ctx, topicsTmpKey(ns), &redis.ZRangeBy{
-		Min: "-inf", Max: "+inf",
-	}).Result()
-	if err == nil {
-		topics = append(topics, members2...)
-	}
-
-	// Deduplicate.
-	seen := make(map[string]struct{}, len(topics))
-	deduped := topics[:0]
-	for _, t := range topics {
-		if _, ok := seen[t]; !ok {
-			seen[t] = struct{}{}
-			deduped = append(deduped, t)
-		}
-	}
-	return deduped
 }
 
 // CheckTriggerMsg moves messages from the waiting queue to the ready queue
 // when their trigger time has been reached.
 func (sc *Scheduler) CheckTriggerMsg(ctx context.Context, topic string) {
-	s := sc.server
-	ns := s.cfg.Namespace
+lkKey := sc.broker.LockKey("trigger", topic)
+lk := sc.broker.TryLock(ctx, lkKey, time.Duration(sc.cfg.MsgScheduleMillis)*time.Millisecond)
+if lk == nil {
+return
+}
+defer lk.Unlock(ctx)
 
-	lk := lock.TryLock(ctx, s.client, lockKey("trigger", ns, topic), time.Duration(s.cfg.MsgScheduleMillis)*time.Millisecond)
-	if lk == nil {
-		return
-	}
-	defer lk.Unlock(ctx)
+batchSize := sc.cfg.CheckTriggerBatchSize
+now := time.Now().UnixMilli()
 
-	wKey := waitingQueueKey(ns, topic)
-	rKey := readyQueueKey(ns, topic)
-	batchSize := s.cfg.CheckTriggerBatchSize
-	now := time.Now().UnixMilli()
+for {
+// Get messages whose trigger time has been reached (with TriggerGraceMillis grace).
+msgIDs, err := sc.broker.GetDueWaiting(ctx, topic, now+sc.cfg.TriggerGraceMillis, batchSize)
+if err != nil || len(msgIDs) == 0 {
+return
+}
 
-	for {
-		// Get messages whose trigger time has been reached (with 100ms grace).
-		msgIDs, err := s.client.ZRangeByScore(ctx, wKey, &redis.ZRangeBy{
-			Min:    "0",
-			Max:    strconv.FormatInt(now+100, 10),
-			Offset: 0,
-			Count:  batchSize,
-		}).Result()
-		if err != nil || len(msgIDs) == 0 {
-			return
-		}
+endLifeIDs, inLifeMsgs := sc.server.checkMsgLife(ctx, topic, msgIDs, false)
 
-		endLifeIDs, inLifeMsgs := s.checkMsgLife(ctx, topic, msgIDs, false)
+// Remove end-of-life messages from waiting queue.
+if len(endLifeIDs) > 0 {
+members := make([]interface{}, len(endLifeIDs))
+for i, id := range endLifeIDs {
+members[i] = id
+}
+if err := sc.broker.RemoveFromWaiting(ctx, topic, members...); err != nil {
+sc.logger.Error("CheckTriggerMsg RemoveFromWaiting failed", "topic", topic, "error", err)
+}
+}
 
-		// Remove end-of-life messages from waiting queue.
-		if len(endLifeIDs) > 0 {
-			members := make([]any, len(endLifeIDs))
-			for i, id := range endLifeIDs {
-				members[i] = id
-			}
-			s.client.ZRem(ctx, wKey, members...)
-		}
+// Move alive messages from waiting to ready atomically.
+if len(inLifeMsgs) > 0 {
+ids := make([]string, len(inLifeMsgs))
+for i, msg := range inLifeMsgs {
+ids[i] = msg.MsgID
+}
+if err := sc.broker.MoveWaitingToReady(ctx, topic, ids); err != nil {
+sc.logger.Error("CheckTriggerMsg MoveWaitingToReady failed", "topic", topic, "error", err)
+}
+sc.server.publishMsgReadyEvent(topic)
 
-		// Move alive messages from waiting to ready using Lua.
-		if len(inLifeMsgs) > 0 {
-			args := make([]any, 0, len(inLifeMsgs)+1)
-			args = append(args, strconv.Itoa(len(inLifeMsgs)))
-			for _, msg := range inLifeMsgs {
-				args = append(args, msg.MsgID)
-			}
-			if err := zremLpushScript.Run(ctx, s.client, []string{wKey, rKey}, args...).Err(); err != nil && err != redis.Nil {
-				slog.Error("checkTrigger zremLpush failed", "topic", topic, "error", err)
-			}
-			s.publishMsgReadyEvent(topic)
+for _, msg := range inLifeMsgs {
+gap := time.Now().UnixMilli() - msg.TriggerTime
+if gap >= 0 {
+sc.monitor.RecordReadyQueueTimeGap(topic, gap)
+}
+sc.monitor.IncrTriggerMsgReady(topic)
+}
+}
 
-			for _, msg := range inLifeMsgs {
-				gap := time.Now().UnixMilli() - msg.TriggerTime
-				if gap >= 0 {
-					s.monitor.RecordReadyQueueTimeGap(topic, gap)
-				}
-				s.monitor.IncrTriggerMsgReady(topic)
-			}
-		}
-
-		if int64(len(msgIDs)) < batchSize {
-			return
-		}
-	}
+if int64(len(msgIDs)) < batchSize {
+return
+}
+}
 }
 
 // CheckTimeoutMsg moves messages from the ack queue back to the ready queue
 // when their ack deadline has expired.
 func (sc *Scheduler) CheckTimeoutMsg(ctx context.Context, topic string) {
-	s := sc.server
-	ns := s.cfg.Namespace
+lkKey := sc.broker.LockKey("timeout", topic)
+lk := sc.broker.TryLock(ctx, lkKey, time.Duration(sc.cfg.MsgScheduleMillis)*time.Millisecond)
+if lk == nil {
+return
+}
+defer lk.Unlock(ctx)
 
-	lk := lock.TryLock(ctx, s.client, lockKey("timeout", ns, topic), time.Duration(s.cfg.MsgScheduleMillis)*time.Millisecond)
-	if lk == nil {
-		return
-	}
-	defer lk.Unlock(ctx)
+batchSize := sc.cfg.CheckTriggerBatchSize
+now := time.Now().UnixMilli()
 
-	aKey := ackQueueKey(ns, topic)
-	rKey := readyQueueKey(ns, topic)
-	batchSize := s.cfg.CheckTriggerBatchSize
-	now := time.Now().UnixMilli()
+for {
+msgIDs, err := sc.broker.GetDueAck(ctx, topic, now, batchSize)
+if err != nil || len(msgIDs) == 0 {
+return
+}
 
-	for {
-		msgIDs, err := s.client.ZRangeByScore(ctx, aKey, &redis.ZRangeBy{
-			Min:    "0",
-			Max:    strconv.FormatInt(now, 10),
-			Offset: 0,
-			Count:  batchSize,
-		}).Result()
-		if err != nil || len(msgIDs) == 0 {
-			return
-		}
+endLifeIDs, inLifeMsgs := sc.server.checkMsgLife(ctx, topic, msgIDs, false)
 
-		endLifeIDs, inLifeMsgs := s.checkMsgLife(ctx, topic, msgIDs, false)
+// Remove end-of-life messages from ack queue.
+if len(endLifeIDs) > 0 {
+members := make([]interface{}, len(endLifeIDs))
+for i, id := range endLifeIDs {
+members[i] = id
+}
+if err := sc.broker.RemoveFromAck(ctx, topic, members...); err != nil {
+sc.logger.Error("CheckTimeoutMsg RemoveFromAck failed", "topic", topic, "error", err)
+}
+}
 
-		// Remove end-of-life messages from ack queue.
-		if len(endLifeIDs) > 0 {
-			members := make([]any, len(endLifeIDs))
-			for i, id := range endLifeIDs {
-				members[i] = id
-			}
-			s.client.ZRem(ctx, aKey, members...)
-		}
+// Move timed-out messages back to ready queue.
+if len(inLifeMsgs) > 0 {
+ids := make([]string, len(inLifeMsgs))
+for i, msg := range inLifeMsgs {
+ids[i] = msg.MsgID
+sc.monitor.IncrTriggerMsgTimeout(topic)
+}
+if err := sc.broker.MoveAckToReady(ctx, topic, ids); err != nil {
+sc.logger.Error("CheckTimeoutMsg MoveAckToReady failed", "topic", topic, "error", err)
+}
+}
 
-		// Move timed-out messages back to ready queue.
-		if len(inLifeMsgs) > 0 {
-			args := make([]any, 0, len(inLifeMsgs)+1)
-			args = append(args, strconv.Itoa(len(inLifeMsgs)))
-			for _, msg := range inLifeMsgs {
-				args = append(args, msg.MsgID)
-				s.monitor.IncrTriggerMsgTimeout(topic)
-			}
-			if err := zremLpushScript.Run(ctx, s.client, []string{aKey, rKey}, args...).Err(); err != nil && err != redis.Nil {
-				slog.Error("checkTimeout zremLpush failed", "topic", topic, "error", err)
-			}
-		}
-
-		if int64(len(msgIDs)) < batchSize {
-			return
-		}
-	}
+if int64(len(msgIDs)) < batchSize {
+return
+}
+}
 }
 
 // CheckExpireMsg scans the ready queue and removes messages that have ended their lifecycle.
 func (sc *Scheduler) CheckExpireMsg(ctx context.Context, topic string) {
-	s := sc.server
-	ns := s.cfg.Namespace
+lkKey := sc.broker.LockKey("expire", topic)
+lk := sc.broker.TryLock(ctx, lkKey, time.Duration(sc.cfg.MsgScheduleMillis)*time.Millisecond)
+if lk == nil {
+return
+}
+defer lk.Unlock(ctx)
 
-	lk := lock.TryLock(ctx, s.client, lockKey("expire", ns, topic), time.Duration(s.cfg.MsgScheduleMillis)*time.Millisecond)
-	if lk == nil {
-		return
-	}
-	defer lk.Unlock(ctx)
+length, err := sc.broker.ReadyQueueLen(ctx, topic)
+if err != nil || length == 0 {
+return
+}
 
-	rKey := readyQueueKey(ns, topic)
-	length, err := s.client.LLen(ctx, rKey).Result()
-	if err != nil || length == 0 {
-		return
-	}
+batchSize := sc.cfg.CheckExpireBatchSize
+for i := int64(0); i < length; i += batchSize {
+count := batchSize
+if i+count > length {
+count = length - i
+}
+msgIDs, err := sc.broker.GetReadyMsgIDs(ctx, topic, i, count)
+if err != nil || len(msgIDs) == 0 {
+continue
+}
 
-	batchSize := int64(100)
-	for i := int64(0); i < length; i += batchSize {
-		end := i + batchSize - 1
-		if end >= length {
-			end = length - 1
-		}
-		msgIDs, err := s.client.LRange(ctx, rKey, i, end).Result()
-		if err != nil || len(msgIDs) == 0 {
-			continue
-		}
-
-		endLifeIDs, _ := s.checkMsgLife(ctx, topic, msgIDs, false)
-		for _, id := range endLifeIDs {
-			s.client.LRem(ctx, rKey, 0, id)
-		}
-	}
+endLifeIDs, _ := sc.server.checkMsgLife(ctx, topic, msgIDs, false)
+for _, id := range endLifeIDs {
+if err := sc.broker.RemoveFromReady(ctx, topic, id); err != nil {
+sc.logger.Error("CheckExpireMsg RemoveFromReady failed", "topic", topic, "error", err)
+}
+}
+}
 }
 
 // CheckActive checks if a topic is still active and performs two-phase eviction
 // for inactive topics.
 func (sc *Scheduler) CheckActive(ctx context.Context, topic string) {
-	s := sc.server
-	ns := s.cfg.Namespace
+lkKey := sc.broker.LockKey("active", topic)
+lk := sc.broker.TryLock(ctx, lkKey, time.Duration(sc.cfg.TopicScheduleSeconds)*time.Second)
+if lk == nil {
+return
+}
+defer lk.Unlock(ctx)
 
-	lk := lock.TryLock(ctx, s.client, lockKey("active", ns, topic), time.Duration(s.cfg.TopicScheduleSeconds)*time.Second)
-	if lk == nil {
-		return
-	}
-	defer lk.Unlock(ctx)
+active := sc.isTopicActive(ctx, topic)
 
-	active := sc.isTopicActive(ctx, ns, topic)
-
-	tKey := topicsKey(ns)
-	tTmpKey := topicsTmpKey(ns)
-	iTagKey := inactiveTagKey(ns, topic)
-
-	if active {
-		// Ensure topic is in the main topics set.
-		s.client.ZAdd(ctx, tKey, redis.Z{
-			Score:  float64(time.Now().UnixMilli()),
-			Member: topic,
-		})
-		// Remove from tmp if present.
-		s.client.ZRem(ctx, tTmpKey, topic)
-		s.client.Del(ctx, iTagKey)
-		return
-	}
-
-	// Check if we already tagged this topic as inactive.
-	_, err := s.client.Get(ctx, iTagKey).Result()
-	if err != nil {
-		// First time seeing it inactive: move from topics to topics_tmp.
-		score, err := s.client.ZScore(ctx, tKey, topic).Result()
-		if err == nil {
-			s.client.ZAdd(ctx, tTmpKey, redis.Z{Score: score, Member: topic})
-		}
-		s.client.ZRem(ctx, tKey, topic)
-		// Set inactive tag with TTL.
-		ttl := time.Duration(s.cfg.TopicScheduleSeconds*4) * time.Second
-		s.client.Set(ctx, iTagKey, fmt.Sprintf("%d", time.Now().UnixMilli()), ttl)
-		return
-	}
-
-	// Second time: fully remove from tmp.
-	s.client.ZRem(ctx, tTmpKey, topic)
-	s.client.Del(ctx, iTagKey)
+if active {
+// Ensure topic is in the main topics set.
+if err := sc.broker.RegisterTopic(ctx, topic, float64(time.Now().UnixMilli())); err != nil {
+sc.logger.Warn("CheckActive RegisterTopic failed", "topic", topic, "error", err)
+}
+// Remove from tmp if present.
+_ = sc.broker.RemoveTopicFromTmp(ctx, topic)
+// Remove inactive tag.
+if rdb, ok := sc.broker.(*ibroker.RDB); ok {
+_ = sc.broker.Del(ctx, rdb.InactiveTagKey(topic))
+}
+return
 }
 
-func (sc *Scheduler) isTopicActive(ctx context.Context, ns, topic string) bool {
-	s := sc.server
+// Check if we already tagged this topic as inactive.
+err := sc.broker.GetInactiveTag(ctx, topic)
+if err != nil {
+// First time seeing it inactive: move from topics to topics_tmp.
+score, err2 := sc.broker.GetTopicScore(ctx, ibroker.BucketTopics, topic)
+if err2 == nil {
+_ = sc.broker.AddTopicToTmp(ctx, topic, score)
+}
+_ = sc.broker.RemoveTopicFromPrimary(ctx, topic)
+// Set inactive tag with TTL.
+ttl := time.Duration(sc.cfg.TopicScheduleSeconds*4) * time.Second
+_ = sc.broker.SetInactiveTag(ctx, topic, ttl)
+return
+}
 
-	// Check active tag.
-	result, err := s.client.Get(ctx, activeTagKey(ns, topic)).Result()
-	if err == nil && result != "" {
-		ts, err := strconv.ParseInt(result, 10, 64)
-		if err == nil {
-			if time.Now().UnixMilli()-ts < s.cfg.TopicActiveTagTimeoutMillis {
-				return true
-			}
-		}
-	}
+// Second time: inactive tag exists -> fully remove from tmp.
+_ = sc.broker.RemoveTopicFromTmp(ctx, topic)
+if rdb, ok := sc.broker.(*ibroker.RDB); ok {
+_ = sc.broker.Del(ctx, rdb.InactiveTagKey(topic))
+}
+}
 
-	// Check if any queue has data.
-	wLen, _ := s.client.ZCard(ctx, waitingQueueKey(ns, topic)).Result()
-	if wLen > 0 {
-		return true
-	}
-	rLen, _ := s.client.LLen(ctx, readyQueueKey(ns, topic)).Result()
-	if rLen > 0 {
-		return true
-	}
-	aLen, _ := s.client.ZCard(ctx, ackQueueKey(ns, topic)).Result()
-	return aLen > 0
+func (sc *Scheduler) isTopicActive(ctx context.Context, topic string) bool {
+// Check active tag.
+result, err := sc.broker.GetActiveTag(ctx, topic)
+if err == nil && result != "" {
+ts, err := strconv.ParseInt(result, 10, 64)
+if err == nil {
+if time.Now().UnixMilli()-ts < sc.cfg.TopicActiveTagTimeoutMillis {
+return true
+}
+}
+}
+
+// Check if any queue has data.
+wLen, _ := sc.broker.WaitingQueueLen(ctx, topic)
+if wLen > 0 {
+return true
+}
+rLen, _ := sc.broker.ReadyQueueLen(ctx, topic)
+if rLen > 0 {
+return true
+}
+aLen, _ := sc.broker.AckQueueLen(ctx, topic)
+return aLen > 0
 }

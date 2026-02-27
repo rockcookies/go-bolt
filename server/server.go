@@ -3,8 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,36 +11,49 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/rockcookies/go-bolt/config"
+	ibroker "github.com/rockcookies/go-bolt/internal/broker"
+	ilog "github.com/rockcookies/go-bolt/internal/log"
 	"github.com/rockcookies/go-bolt/model"
 	"github.com/rockcookies/go-bolt/monitor"
 )
 
 // Server is the core delay queue engine backed by Redis.
 type Server struct {
-	client  redis.UniversalClient
+	broker  ibroker.Broker
 	cfg     *config.Config
 	monitor *monitor.Monitor
+	logger  ilog.Logger
 
 	// local cache for topic active tags to avoid redundant Redis writes.
-	activeCache    sync.Map // map[string]int64 (topic -> lastActiveTimestamp)
-	activeCacheTTL time.Duration
+	activeCache sync.Map // map[string]int64 (topic -> lastActiveTimestamp)
 
 	// event aggregation for pubsub ready notifications.
 	readyEventMu     sync.Mutex
 	readyEventTopics map[string]struct{}
 
-	stopCh chan struct{}
+	done chan struct{}
 }
 
-// NewServer creates a new delay queue server.
+// NewServer creates a new delay queue server backed by a raw Redis client.
+// This is the primary constructor for production and test use.
 func NewServer(client redis.UniversalClient, cfg *config.Config, mon *monitor.Monitor) *Server {
+	b := ibroker.NewRDB(client, cfg.Namespace)
+	return NewServerWithBroker(b, cfg, mon, ilog.NewDefaultLogger())
+}
+
+// NewServerWithBroker creates a Server with full dependency injection.
+// Prefer this constructor in tests that use a mock Broker.
+func NewServerWithBroker(b ibroker.Broker, cfg *config.Config, mon *monitor.Monitor, logger ilog.Logger) *Server {
+	if logger == nil {
+		logger = ilog.NewDefaultLogger()
+	}
 	return &Server{
-		client:           client,
+		broker:           b,
 		cfg:              cfg,
 		monitor:          mon,
-		activeCacheTTL:   30 * time.Second,
+		logger:           logger,
 		readyEventTopics: make(map[string]struct{}),
-		stopCh:           make(chan struct{}),
+		done:             make(chan struct{}),
 	}
 }
 
@@ -82,7 +93,7 @@ func (s *Server) SendMsg(ctx context.Context, req *model.SendRequest) *model.Sen
 	}
 
 	var status model.DelayMsgStatus
-	if delayMs <= 100 {
+	if delayMs <= s.cfg.DirectReadyThresholdMillis {
 		status = model.StatusReady
 	} else {
 		status = model.StatusWaiting
@@ -116,24 +127,24 @@ func (s *Server) SendMsg(ctx context.Context, req *model.SendRequest) *model.Sen
 		// If existing is nil (race condition / expired key), just proceed.
 	}
 
-	ns := s.cfg.Namespace
-
 	switch status {
 	case model.StatusWaiting:
-		s.client.ZAdd(ctx, waitingQueueKey(ns, req.Topic), redis.Z{
-			Score:  float64(triggerTime),
-			Member: msgID,
-		})
+		if err := s.broker.EnqueueWaiting(ctx, req.Topic, msgID, triggerTime); err != nil {
+			s.logger.Error("SendMsg EnqueueWaiting failed", "topic", req.Topic, "error", err)
+			return &model.SendResponse{Code: model.CodeInternalError, Msg: "failed to enqueue message"}
+		}
 	case model.StatusReady:
-		s.client.LPush(ctx, readyQueueKey(ns, req.Topic), msgID)
+		if err := s.broker.EnqueueReady(ctx, req.Topic, msgID); err != nil {
+			s.logger.Error("SendMsg EnqueueReady failed", "topic", req.Topic, "error", err)
+			return &model.SendResponse{Code: model.CodeInternalError, Msg: "failed to enqueue message"}
+		}
 		s.publishMsgReadyEvent(req.Topic)
 	}
 
 	// Register the topic as active.
-	s.client.ZAdd(ctx, topicsKey(ns), redis.Z{
-		Score:  float64(now),
-		Member: req.Topic,
-	})
+	if err := s.broker.RegisterTopic(ctx, req.Topic, float64(now)); err != nil {
+		s.logger.Warn("SendMsg RegisterTopic failed", "topic", req.Topic, "error", err)
+	}
 
 	s.monitor.IncrSendMsg(req.Topic)
 	return &model.SendResponse{Code: model.CodeSuccess, DelayMsg: msg}
@@ -161,19 +172,16 @@ func (s *Server) PullMsg(ctx context.Context, req *model.PullRequest) *model.Pul
 }
 
 func (s *Server) doPullMsg(ctx context.Context, topic string, batch int, ackTimeout int64, retryCount int) *model.PullResponse {
-	ns := s.cfg.Namespace
-	rKey := readyQueueKey(ns, topic)
-	aKey := ackQueueKey(ns, topic)
 	now := time.Now().UnixMilli()
 	ackDeadline := now + ackTimeout
 
 	msgIDs := make([]string, 0, batch)
 	for range batch {
-		result, err := pullMsgScript.Run(ctx, s.client, []string{rKey, aKey}, ackDeadline).Result()
-		if err != nil || result == nil {
+		msgID, err := s.broker.PullFromReady(ctx, topic, ackDeadline)
+		if err != nil || msgID == "" {
 			break
 		}
-		msgIDs = append(msgIDs, fmt.Sprintf("%v", result))
+		msgIDs = append(msgIDs, msgID)
 	}
 
 	if len(msgIDs) == 0 {
@@ -184,11 +192,13 @@ func (s *Server) doPullMsg(ctx context.Context, topic string, batch int, ackTime
 
 	// Remove end-of-life messages from ack queue.
 	if len(endLifeIDs) > 0 {
-		members := make([]any, len(endLifeIDs))
+		members := make([]interface{}, len(endLifeIDs))
 		for i, id := range endLifeIDs {
 			members[i] = id
 		}
-		s.client.ZRem(ctx, aKey, members...)
+		if err := s.broker.RemoveFromAck(ctx, topic, members...); err != nil {
+			s.logger.Warn("doPullMsg RemoveFromAck failed", "topic", topic, "error", err)
+		}
 	}
 
 	// If all pulled messages are end-of-life and we haven't retried yet, try once more.
@@ -209,8 +219,7 @@ func (s *Server) doPullMsg(ctx context.Context, topic string, batch int, ackTime
 
 // HasReadyMsg checks if there are messages in the ready queue.
 func (s *Server) HasReadyMsg(ctx context.Context, topic string) bool {
-	ns := s.cfg.Namespace
-	length, err := s.client.LLen(ctx, readyQueueKey(ns, topic)).Result()
+	length, err := s.broker.ReadyQueueLen(ctx, topic)
 	return err == nil && length > 0
 }
 
@@ -220,9 +229,6 @@ func (s *Server) AckMsg(ctx context.Context, req *model.AckRequest) *model.AckRe
 		return &model.AckResponse{Code: model.CodeParamWrong, Msg: "topic and msgId are required"}
 	}
 
-	ns := s.cfg.Namespace
-	aKey := ackQueueKey(ns, req.Topic)
-
 	if req.Ack {
 		// Positive ack: mark as consumed.
 		msg := s.getMsg(ctx, req.Topic, req.MsgID)
@@ -231,12 +237,14 @@ func (s *Server) AckMsg(ctx context.Context, req *model.AckRequest) *model.AckRe
 		}
 		msg.Status = model.StatusConsumeOK
 		s.saveOrUpdateMsg(ctx, msg, false, true)
-		s.client.ZRem(ctx, aKey, req.MsgID)
+		if err := s.broker.RemoveFromAck(ctx, req.Topic, req.MsgID); err != nil {
+			s.logger.Warn("AckMsg RemoveFromAck failed", "topic", req.Topic, "error", err)
+		}
 	} else {
-		// Negative ack: move back to ready queue for retry.
-		rKey := readyQueueKey(ns, req.Topic)
-		s.client.ZRem(ctx, aKey, req.MsgID)
-		s.client.LPush(ctx, rKey, req.MsgID)
+		// Negative ack: move back to ready queue for retry atomically.
+		if err := s.broker.MoveAckToReady(ctx, req.Topic, []string{req.MsgID}); err != nil {
+			s.logger.Warn("AckMsg MoveAckToReady failed", "topic", req.Topic, "error", err)
+		}
 		s.publishMsgReadyEvent(req.Topic)
 	}
 
@@ -250,17 +258,16 @@ func (s *Server) DeleteMsg(ctx context.Context, req *model.DeleteRequest) *model
 		return &model.DeleteResponse{Code: model.CodeParamWrong, Msg: "topic and msgId are required"}
 	}
 
-	ns := s.cfg.Namespace
 	msg := s.getMsg(ctx, req.Topic, req.MsgID)
 	if msg == nil {
 		return &model.DeleteResponse{Code: model.CodeNotExists, Msg: "msg not found"}
 	}
 
-	if req.Release {
+	if req.HardDelete {
 		// Hard delete: remove from Redis entirely.
-		s.client.Del(ctx, msgKey(ns, req.Topic, req.MsgID))
-		s.client.ZRem(ctx, waitingQueueKey(ns, req.Topic), req.MsgID)
-		s.client.LRem(ctx, readyQueueKey(ns, req.Topic), 1, req.MsgID)
+		_ = s.broker.DeleteMsg(ctx, req.Topic, req.MsgID)
+		_ = s.broker.RemoveFromWaiting(ctx, req.Topic, req.MsgID)
+		_ = s.broker.RemoveFromReady(ctx, req.Topic, req.MsgID)
 	} else {
 		// Soft delete: mark as deleted.
 		msg.Status = model.StatusDelete
@@ -305,17 +312,11 @@ func (s *Server) checkMsgLife(ctx context.Context, topic string, msgIDs []string
 		return nil, nil
 	}
 
-	ns := s.cfg.Namespace
 	now := time.Now().UnixMilli()
 
-	// MGET all messages.
-	keys := make([]string, len(msgIDs))
-	for i, id := range msgIDs {
-		keys[i] = msgKey(ns, topic, id)
-	}
-	results, err := s.client.MGet(ctx, keys...).Result()
+	results, err := s.broker.GetMsgMulti(ctx, topic, msgIDs)
 	if err != nil {
-		slog.Error("checkMsgLife MGET failed", "error", err)
+		s.logger.Error("checkMsgLife GetMsgMulti failed", "topic", topic, "error", err)
 		return nil, nil
 	}
 
@@ -382,9 +383,8 @@ func (s *Server) checkMsgLife(ctx context.Context, topic string, msgIDs []string
 
 // getMsg retrieves a single message from Redis.
 func (s *Server) getMsg(ctx context.Context, topic, msgID string) *model.DelayMsg {
-	ns := s.cfg.Namespace
-	result, err := s.client.Get(ctx, msgKey(ns, topic, msgID)).Result()
-	if err != nil {
+	result, err := s.broker.GetMsg(ctx, topic, msgID)
+	if err != nil || result == "" {
 		return nil
 	}
 	var msg model.DelayMsg
@@ -396,39 +396,43 @@ func (s *Server) getMsg(ctx context.Context, topic, msgID string) *model.DelayMs
 
 // saveOrUpdateMsg saves or updates a message in Redis.
 // If checkExists is true, uses SET NX PX (dedup semantics); returns false if key already exists.
-// If endLife is true, uses a short TTL (endLifeMsgExpireMillis).
+// If endLife is true, uses a short TTL (EndLifeMsgExpireMillis).
 func (s *Server) saveOrUpdateMsg(ctx context.Context, msg *model.DelayMsg, checkExists, endLife bool) bool {
-	ns := s.cfg.Namespace
-	key := msgKey(ns, msg.Topic, msg.MsgID)
 	now := time.Now().UnixMilli()
 
 	data, err := json.Marshal(msg)
 	if err != nil {
-		slog.Error("saveOrUpdateMsg marshal failed", "error", err)
+		s.logger.Error("saveOrUpdateMsg marshal failed", "error", err)
 		return false
+	}
+	dataStr := string(data)
+
+	normalTTLMs := func() time.Duration {
+		ttl := msg.ExpireTime - now + s.cfg.EndLifeMsgExpireMillis*s.cfg.NormalMsgTTLMultiplier
+		if ttl <= 0 {
+			ttl = s.cfg.EndLifeMsgExpireMillis
+		}
+		return time.Duration(ttl) * time.Millisecond
 	}
 
 	if checkExists {
-		normalTTL := msg.ExpireTime - now + s.cfg.EndLifeMsgExpireMillis*3
-		if normalTTL <= 0 {
-			normalTTL = s.cfg.EndLifeMsgExpireMillis
-		}
-		ok, err := s.client.SetNX(ctx, key, string(data), time.Duration(normalTTL)*time.Millisecond).Result()
+		ok, err := s.broker.SaveMsgNX(ctx, msg.Topic, msg.MsgID, dataStr, normalTTLMs())
 		if err != nil {
-			slog.Error("saveOrUpdateMsg SET NX failed", "error", err)
+			s.logger.Error("saveOrUpdateMsg SaveMsgNX failed", "error", err)
 			return false
 		}
 		return ok
 	}
 
+	var ttl time.Duration
 	if endLife {
-		s.client.Set(ctx, key, string(data), time.Duration(s.cfg.EndLifeMsgExpireMillis)*time.Millisecond)
+		ttl = time.Duration(s.cfg.EndLifeMsgExpireMillis) * time.Millisecond
 	} else {
-		normalTTL := msg.ExpireTime - now + s.cfg.EndLifeMsgExpireMillis*3
-		if normalTTL <= 0 {
-			normalTTL = s.cfg.EndLifeMsgExpireMillis
-		}
-		s.client.Set(ctx, key, string(data), time.Duration(normalTTL)*time.Millisecond)
+		ttl = normalTTLMs()
+	}
+
+	if err := s.broker.SaveMsg(ctx, msg.Topic, msg.MsgID, dataStr, ttl); err != nil {
+		s.logger.Error("saveOrUpdateMsg SaveMsg failed", "error", err)
 	}
 	return true
 }
@@ -437,15 +441,17 @@ func (s *Server) saveOrUpdateMsg(ctx context.Context, msg *model.DelayMsg, check
 func (s *Server) active(ctx context.Context, topic string) {
 	now := time.Now().UnixMilli()
 
+	cacheTTLMs := s.cfg.ActiveCacheTTLSeconds * 1000
 	if cached, ok := s.activeCache.Load(topic); ok {
-		if ts, ok := cached.(int64); ok && now-ts < s.activeCacheTTL.Milliseconds() {
+		if ts, ok := cached.(int64); ok && now-ts < cacheTTLMs {
 			return
 		}
 	}
 
-	ns := s.cfg.Namespace
 	ttl := time.Duration(s.cfg.TopicActiveTagTimeoutMillis*3) * time.Millisecond
-	s.client.Set(ctx, activeTagKey(ns, topic), strconv.FormatInt(now, 10), ttl)
+	if err := s.broker.SetActiveTag(ctx, topic, strconv.FormatInt(now, 10), ttl); err != nil {
+		s.logger.Warn("active SetActiveTag failed", "topic", topic, "error", err)
+	}
 	s.activeCache.Store(topic, now)
 }
 
@@ -457,17 +463,25 @@ func (s *Server) publishMsgReadyEvent(topic string) {
 }
 
 // startReadyEventPublisher starts a background goroutine that batches and publishes
-// ready events every 100ms.
-func (s *Server) startReadyEventPublisher(ctx context.Context) {
-	ticker := time.NewTicker(100 * time.Millisecond)
+// ready events every ReadyEventFlushMillis ms.
+func (s *Server) startReadyEventPublisher(wg *sync.WaitGroup, ctx context.Context) {
+	if wg != nil {
+		wg.Add(1)
+	}
+	ticker := time.NewTicker(time.Duration(s.cfg.ReadyEventFlushMillis) * time.Millisecond)
 
 	go func() {
+		if wg != nil {
+			defer wg.Done()
+		}
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
+				s.flushReadyEvents(ctx)
 				return
-			case <-s.stopCh:
+			case <-s.done:
+				s.flushReadyEvents(ctx)
 				return
 			case <-ticker.C:
 				s.flushReadyEvents(ctx)
@@ -486,23 +500,37 @@ func (s *Server) flushReadyEvents(ctx context.Context) {
 	s.readyEventTopics = make(map[string]struct{})
 	s.readyEventMu.Unlock()
 
-	channel := publishChannel(s.cfg.Namespace)
 	for topic := range topics {
-		payload, _ := json.Marshal(map[string]string{"topic": topic})
-		if err := s.client.Publish(ctx, channel, string(payload)).Err(); err != nil {
-			slog.Error("publish ready event failed", "topic", topic, "error", err)
+		if err := s.broker.PublishReadyEvent(ctx, topic); err != nil {
+			s.logger.Error("flushReadyEvents PublishReadyEvent failed", "topic", topic, "error", err)
 		}
 	}
 }
 
 // Start begins background goroutines (ready event publisher).
-func (s *Server) Start(ctx context.Context) {
-	s.startReadyEventPublisher(ctx)
+// If wg is non-nil, the goroutine is tracked so callers can wait for it to finish.
+func (s *Server) Start(wg *sync.WaitGroup, ctx context.Context) {
+	s.startReadyEventPublisher(wg, ctx)
 }
 
-// Stop signals all background goroutines to stop.
-func (s *Server) Stop() {
-	close(s.stopCh)
+// Shutdown signals all background goroutines to stop.
+func (s *Server) Shutdown() {
+	close(s.done)
+}
+
+// Broker returns the underlying broker (e.g. for re-use in Scheduler/LongPolling).
+func (s *Server) Broker() ibroker.Broker {
+	return s.broker
+}
+
+// Config returns the server configuration.
+func (s *Server) Config() *config.Config {
+	return s.cfg
+}
+
+// Monitor returns the server monitor.
+func (s *Server) Monitor() *monitor.Monitor {
+	return s.monitor
 }
 
 func genMsgID() string {
